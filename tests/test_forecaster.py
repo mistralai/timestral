@@ -91,7 +91,9 @@ def test_forecast_threshold_probabilities_interpolate_quantiles() -> None:
 
     torch.testing.assert_close(forecast.probability_below([15.0, 15.0]), torch.tensor([[[0.7], [0.5]]]))
     torch.testing.assert_close(forecast.probability_above([15.0, 15.0]), torch.tensor([[[0.3], [0.5]]]))
-    torch.testing.assert_close(forecast.probability_above(30.0), torch.full((1, 2, 1), 0.1))
+    torch.testing.assert_close(
+        forecast.probability_above(30.0), torch.tensor([[[0.1 * math.exp(-4)], [0.1 * math.exp(-2)]]])
+    )
     torch.testing.assert_close(forecast.probability_outside(5.0, 15.0), torch.tensor([[[0.6], [0.6]]]))
 
     with pytest.raises(ValueError, match="lower threshold must be <= upper threshold"):
@@ -135,3 +137,59 @@ def test_from_pretrained_local_directory_and_hub_repo(tmp_path, monkeypatch) -> 
                                              "local_files_only": True,
                                              "allow_patterns": ["config.json", "model.safetensors"]})]
     torch.testing.assert_close(hub.forecast(x, prediction_length=12).quantiles, expected, rtol=0, atol=0)
+
+
+def test_tail_probabilities_and_point_mass():
+    forecast = Forecast(torch.tensor([[[[4., 5., 6.], [5., 5., 5.]]]]), (0.01, 0.5, 0.99))
+    assert forecast.probability_outside(-1000, 1000).max() == 0
+    assert forecast.probability_above(5)[0, 0, 1] == 0
+    assert 0 < forecast.probability_above(6.01)[0, 0, 0] < 0.01
+
+
+def test_bounded_feedback_with_known_covariates(monkeypatch):
+    fc = tiny_forecaster(block_size=1)
+    contexts = []
+    predict = fc.model.predict_block
+
+    def capture(context, *args):
+        contexts.append(context[:, -8:].clone())
+        return predict(context, *args)
+
+    monkeypatch.setattr(fc.model, "predict_block", capture)
+    fc.forecast(series(1, 1, 16), 16, lower_bounds=3, upper_bounds=3, known_covariates=torch.ones(1, 1, 32))
+    for block, sign in [(1, 1), (3, -1)]:
+        assert (contexts[block][0] == 3 * sign).all()
+        assert (contexts[block][1] == sign).all()
+
+
+def test_mixed_transforms_match_manual_inference():
+    fc = tiny_forecaster()
+    x = torch.rand(1, 4, 32) * 0.8 + 0.1
+    x[..., 4] = torch.nan
+    cov = torch.rand(1, 1, 48)
+    manual = torch.stack([x[:, 0].log(), x[:, 1].log1p(), x[:, 2].logit(), x[:, 3]], 1)
+    raw = fc.forecast(manual, 16, known_covariates=cov.log(), clip_nonnegative=False).quantiles
+    expected = torch.stack([raw[:, 0].exp(), raw[:, 1].expm1(), raw[:, 2].sigmoid(), raw[:, 3]], 1)
+    result = fc.forecast(
+        x,
+        16,
+        transform=["log", "log1p", "logit", None],
+        known_transform="log",
+        known_covariates=cov,
+        clip_nonnegative=False,
+    )
+    torch.testing.assert_close(result.quantiles, expected)
+    with pytest.raises(ValueError, match="log"):
+        fc.forecast(torch.zeros(12), 1, transform="log")
+
+
+def test_transformed_forecast_bounds_and_mask():
+    fc = tiny_forecaster(block_size=1)
+    x = torch.linspace(0, 0.9, 24)
+    result = fc.forecast(x, 20, observation_mask=x > 0, transform="logit", lower_bounds=0.1, upper_bounds=0.8)
+    assert (result.quantiles >= 0.1).all() and (result.quantiles <= 0.8).all()
+    assert result.probability_outside(0.09, 0.8).max() == 0
+    with pytest.raises(ValueError, match="domain"):
+        fc.forecast(x, 1, transform="logit", lower_bounds=2)
+    with pytest.raises(ValueError, match="channel"):
+        fc.forecast(x, 1, transform=["log", None])

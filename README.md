@@ -106,6 +106,65 @@ they do not by themselves establish contamination, safety, attribution, or compl
 Threshold probabilities can support review queues, but should be calibrated on local held-out
 observations before alerting.
 
+### Rolling water-quality evaluation
+
+Use a regular grid with missing values marked by NaN. This example assumes two daily
+series in the order chlorophyll-a and temperature, with Python dates in `dates`.
+Choose the seasonal lag and thresholds for the site.
+
+```python
+from timestral.backtest import backtest
+from timestral.calibration import Calibration
+
+def predict(history, horizon):
+    return forecaster.forecast(history, horizon, transform=["log", None],
+                               clip_nonnegative=False)
+
+run = backtest(predict, observations, initial=730, horizon=7, season=365,
+               step=7, dates=dates)
+scores = run.scores(threshold=[10.0, 25.0])
+print(scores["model"]["mase"])  # (variable, lead)
+
+# Use a dedicated calibration period ending before the first evaluation origin.
+calibration = Calibration.fit(run, threshold=[10.0, 25.0])
+raw = predict(observations[None], 7)
+adjusted = calibration.adjust(raw)
+risk = calibration.probability_above(raw)
+```
+
+- `observations` has shape `(V, T)` or `(T,)`. Each callback receives only the
+  prefix `(1, V, origin)` and the horizon. For weather inputs, retrieve the forecast
+  available at that origin. Keep measured future weather out of the callback.
+- Compare `model`, `persistence`, `seasonal` and, with dates, `climatology`.
+  Climatology pools earlier observations by month and day. Missing matches are
+  omitted. Inspect `count` before comparing scores. Point baselines repeat one
+  value across all quantiles.
+- MASE uses each prefix's mean absolute seasonal difference. WQL averages twice
+  the summed pinball loss across levels and divides by summed absolute observations.
+  Undefined scales or denominators yield NaN. Coverage uses central 80% and 90%
+  intervals. A threshold adds Brier scores and equal-width reliability bins with
+  `bin_count`, `mean_probability` and `event_rate`.
+- Use `transform`, `past_transform` and `known_transform` for targets and numeric
+  covariates. Each accepts one name or a per-channel list. Use `log` for positive
+  values, `log1p` above −1, `logit` strictly between 0 and 1, or `None`.
+  Quantiles and bounds use original units. Feedback respects bounds on both passes.
+- Threshold probabilities interpolate between quantiles and extrapolate with
+  exponential tails matching the adjacent slope. Flat edges carry no additional
+  tail. These are modeling assumptions. Check reliability on later data.
+- Calibration fits residual quantiles and isotonic exceedance curves independently
+  per variable and lead. Both methods consume the original forecast. Sample ranks
+  are capped at available observations. Sparse events and serial dependence can
+  limit calibration. Evaluate on a separate, later period before operational use.
+
+For a single sensor or satellite series, `timestral.water.prepare_water` aggregates
+complete intervals in `[start, stop)` using NumPy timestamps and a duration such as
+`np.timedelta64(7, "D")`. Set `expected` to scheduled readings per interval.
+Use `median` as the target and `fraction_observed` as a past covariate. Censored
+values are excluded and counted separately. Supply measured additive bias via
+`drift`. Optional `max_change` rejects jumps from the last accepted reading and
+`flatline` rejects repeated readings starting at the specified run length. Inspect
+rejections for real changes before using either filter.
+
 ### Water-quality covariates
 
 Keep measurements at their available precision: a sunshine duration such as

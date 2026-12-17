@@ -33,6 +33,36 @@ from timestral.scaler import advancing_block_frames, causal_patch_loc_scale, cla
 ArrayLike = Tensor | np.ndarray
 BoundLike = ArrayLike | float | list[float] | tuple[float, ...]
 ThresholdLike = BoundLike
+Transform = str | list[str | None] | tuple[str | None, ...] | None
+
+
+def _transform(x: Tensor, spec: Transform, *, inverse=False, bounds=False) -> Tensor:
+    if spec is None:
+        return x
+    names = [spec] * x.shape[1] if isinstance(spec, str) else spec
+    if len(names) != x.shape[1]:
+        raise ValueError("transform must specify one entry per channel")
+    result = x.clone()
+    for i, name in enumerate(names):
+        if name is None:
+            continue
+        v = x[:, i]
+        if name in ("log", "log1p"):
+            minimum = 0 if name == "log" else -1
+            if inverse:
+                y = v.exp() if name == "log" else v.expm1()
+            else:
+                if bounds:
+                    v = v.clamp_min(minimum)
+                y = v.log() if name == "log" else v.log1p()
+        elif name == "logit":
+            y = v.sigmoid() if inverse else (v.clamp(0, 1) if bounds else v).logit()
+        else:
+            raise ValueError(f"unknown transform {name!r}")
+        if not bounds and (~v.isnan() & ~y.isfinite()).any():
+            raise ValueError(f"non-finite result for {name} transform on channel {i}")
+        result[:, i] = y
+    return result
 
 
 @dataclass(frozen=True)
@@ -46,6 +76,7 @@ class Forecast:
 
     quantiles: Tensor
     quantile_levels: tuple[float, ...]
+    bounds: tuple[Tensor, Tensor] | None = None  # (B, V), in physical units
 
     @property
     def median(self) -> Tensor:
@@ -59,7 +90,7 @@ class Forecast:
         return self.quantiles[..., self.quantile_levels.index(level)]
 
     def probability_below(self, threshold: ThresholdLike) -> Tensor:
-        """Approximate `P(value <= threshold)` between quantiles, capped at the outer levels."""
+        """Approximate `P(value <= threshold)` by interpolation with exponential tails."""
         values = self._as_threshold(threshold)
         indices = torch.searchsorted(
             self.quantiles.contiguous(), values[..., None].contiguous(), right=True
@@ -74,14 +105,24 @@ class Forecast:
         width = upper_values - lower_values
         interpolated = lower_levels + (upper_levels - lower_levels) * (values - lower_values) / width.clamp_min(1e-12)
         cdf = torch.where(width > 0, interpolated, upper_levels)
-        return torch.where(
-            indices == 0,
-            levels[0],
-            torch.where(indices == len(self.quantile_levels), levels[-1], cdf),
-        )
+        # Match the slope of each adjacent segment. A flat edge has no tail.
+        first, last = self.quantiles[..., 0], self.quantiles[..., -1]
+        if len(levels) == 1:
+            return (values >= first).to(values.dtype)
+        left = (self.quantiles[..., 1] - first) * levels[0] / (levels[1] - levels[0])
+        right = (last - self.quantiles[..., -2]) * (1 - levels[-1]) / (levels[-1] - levels[-2])
+        low = levels[0] * torch.exp((values - first).clamp_max(0) / left.clamp_min(1e-30))
+        high = (1 - levels[-1]) * torch.exp((last - values).clamp_max(0) / right.clamp_min(1e-30))
+        cdf = torch.where(values < first, torch.where(left > 0, low, 0), cdf)
+        cdf = torch.where(values >= last, torch.where(right > 0, 1 - high, 1), cdf)
+        if self.bounds is not None:
+            lower, upper = self.bounds
+            cdf = torch.where(values < lower[..., None], 0, cdf)
+            cdf = torch.where(values >= upper[..., None], 1, cdf)
+        return cdf
 
     def probability_above(self, threshold: ThresholdLike) -> Tensor:
-        """Approximate `P(value > threshold)` between quantiles, capped at the outer levels."""
+        """Approximate `P(value > threshold)` by interpolation with exponential tails."""
         return 1.0 - self.probability_below(threshold)
 
     def probability_outside(self, lower: ThresholdLike, upper: ThresholdLike) -> Tensor:
@@ -223,6 +264,9 @@ class TimestralForecaster:
         clip_nonnegative: bool = True,
         lower_bounds: BoundLike | None = None,
         upper_bounds: BoundLike | None = None,
+        transform: Transform = None,
+        past_transform: Transform = None,
+        known_transform: Transform = None,
     ) -> Forecast:
         """Forecast `prediction_length` steps after `context`.
 
@@ -230,6 +274,9 @@ class TimestralForecaster:
             context: `(B, V, T)`, `(B, T)` (one variate) or `(T,)` (one series). NaN marks
                 a missing value. The variates of a series are forecast jointly.
             prediction_length: Horizon in time steps.
+            transform: log, log1p, logit or None, globally or per target.
+            past_transform: Same options for numeric past covariates.
+            known_transform: Same options for numeric known covariates.
             observation_mask: Optional boolean mask shaped like `context`; False marks
                 additional missing values.
             past_covariates: `(B, C_past, T)` covariates known over the context only.
@@ -257,10 +304,22 @@ class TimestralForecaster:
         upper = self._as_bounds(upper_bounds, inputs.shape[:2], "upper_bounds", float("inf"))
         if (lower > upper).any():
             raise ValueError("lower_bounds must be <= upper_bounds")
+        if clip_nonnegative:
+            lower = torch.where(nonnegative_context(inputs, mask), lower.clamp_min(0).minimum(upper), lower)
+        lo = _transform(lower, transform, bounds=True)
+        hi = _transform(upper, transform, bounds=True)
+        if lo.isposinf().any() or hi.isneginf().any():
+            raise ValueError("bounds exclude the transform domain")
+        if transform is not None:
+            inputs = _transform(inputs.masked_fill(~mask, torch.nan), transform).masked_fill(~mask, 0)
         b = inputs.shape[0]
         t = inputs.shape[-1]
         past = self._as_covariates(past_covariates, b, t, "past_covariates")
         known = self._as_covariates(known_covariates, b, t + prediction_length, "known_covariates")
+        if past is not None:
+            past = _transform(past, past_transform)
+        if known is not None:
+            known = _transform(known, known_transform)
         cat_past = self._as_categorical(categorical_past_covariates, b, t, "categorical_past_covariates")
         cat_known = self._as_categorical(
             categorical_known_covariates, b, t + prediction_length, "categorical_known_covariates"
@@ -277,19 +336,26 @@ class TimestralForecaster:
         if covariates["known_covariates"] is not None and not self.supports_known_covariates:
             raise ValueError("this checkpoint cannot condition on known-future covariates")
 
-        quantiles = self._forecast_raw(inputs, mask, prediction_length, **covariates)
+        quantiles = self._forecast_raw(inputs, mask, prediction_length, (lo, hi), **covariates)
         if symmetric_averaging:
             levels = self.quantile_levels
             assert all(abs(lo + hi - 1.0) < 1e-9 for lo, hi in zip(levels, reversed(levels))), (
                 f"symmetric averaging needs quantile levels symmetric about 0.5, got {levels}"
             )
-            mirrored = self._forecast_raw(-inputs, mask, prediction_length, **mirrored_covariates)
+            mirrored = self._forecast_raw(-inputs, mask, prediction_length, (-hi, -lo), **mirrored_covariates)
             quantiles = 0.5 * (quantiles + (-mirrored).flip(-1))
-        if clip_nonnegative:
-            eligible = nonnegative_context(inputs, mask)
-            quantiles = torch.where(eligible[..., None, None], quantiles.clamp_min(0), quantiles)
+        quantiles = _transform(quantiles, transform, inverse=True)
         quantiles = quantiles.clamp(lower[..., None, None], upper[..., None, None])
-        return Forecast(quantiles=quantiles, quantile_levels=self.quantile_levels)
+        if transform is not None:
+            # Include intrinsic support even when explicit bounds are absent.
+            names = [transform] * inputs.shape[1] if isinstance(transform, str) else transform
+            lower, upper = lower.clone(), upper.clone()
+            for i, name in enumerate(names):
+                if name in ("log", "log1p", "logit"):
+                    lower[:, i].clamp_min_(-1 if name == "log1p" else 0)
+                if name == "logit":
+                    upper[:, i].clamp_max_(1)
+        return Forecast(quantiles, self.quantile_levels, (lower, upper))
 
     def _as_bounds(self, values: BoundLike | None, shape: tuple[int, int], name: str, default: float) -> Tensor:
         if values is None:
@@ -382,6 +448,7 @@ class TimestralForecaster:
         inputs: Tensor,
         observation_mask: Tensor,
         prediction_length: int,
+        feedback_bounds: tuple[Tensor, Tensor],
         past_covariates: Tensor | None = None,
         known_covariates: Tensor | None = None,
     ) -> Tensor:
@@ -390,7 +457,9 @@ class TimestralForecaster:
         rows, mask, role_ids, known_future, known_future_mask, n_tgt = self._assemble_rows(
             inputs, observation_mask, prediction_length, past_covariates, known_covariates
         )
-        quantiles = self._block_ar_decode(rows, mask, prediction_length, role_ids, known_future, known_future_mask)
+        quantiles = self._block_ar_decode(
+            rows, mask, prediction_length, role_ids, known_future, known_future_mask, feedback_bounds
+        )
         quantiles = quantiles[:, :n_tgt]
         if self.quantile_real_cap_k > 0:
             quantiles = self._cap_quantiles(quantiles, rows[:, :n_tgt], mask[:, :n_tgt])
@@ -479,6 +548,7 @@ class TimestralForecaster:
         role_ids: Tensor | None,
         known_future: Tensor | None,
         known_future_mask: Tensor | None,
+        feedback_bounds: tuple[Tensor, Tensor],
     ) -> Tensor:
         """Decode block by block in the packed `(R, T)` layout; returns `(B, V, H, Q)`.
 
@@ -514,6 +584,9 @@ class TimestralForecaster:
             if remaining <= 0:
                 break
             feedback = replace_extreme_values(quantiles[..., self.median_index], self.extreme_value_threshold)
+            lo, hi = feedback_bounds
+            targets = feedback.view(b, v, blen)[:, : lo.shape[1]]
+            targets.clamp_(lo[..., None], hi[..., None])
             feedback_mask = torch.ones_like(feedback, dtype=torch.bool)
             if role_ids is not None:
                 assert known_rows is not None and past_rows is not None
